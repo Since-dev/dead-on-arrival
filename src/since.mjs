@@ -39,7 +39,53 @@ const short = (value, limit = 3_000) => {
   return text.length > limit ? `${text.slice(0, limit)}\n[cut at ${limit} characters]` : text
 }
 
+/** The quoted string on a line that is the model id the check names, or the alias or prefix it stands for (the CLI's `writtenId`). */
+function writtenId(line, name) {
+  const wanted = String(name).toLowerCase()
+  for (const match of line.matchAll(/["'`]([^"'`\s]{3,})["'`]/g)) {
+    const lower = match[1].toLowerCase()
+    if (lower === wanted || wanted.startsWith(`${lower}-`) || wanted.startsWith(`${lower}@`) || wanted.endsWith(`/${lower}`) || lower.endsWith(wanted)) return match[1]
+  }
+  return null
+}
+
+/**
+ * The write-time hook's note for an answer's files (distribution/cli/src/hook.mjs, as it reads a whole change): one check of the files as a
+ * set, and one line for each proven finding at its place, with what to move to and the line to write. Null when nothing is proven.
+ */
+export async function hookNote(files) {
+  if (!files.length) return null
+  const answer = await check({ files, detail: "summary" })
+  const lines = []
+  for (const finding of Array.isArray(answer.findings) ? answer.findings : []) {
+    if (finding.state !== "affected") continue
+    // As the CLI's hook words it (distribution/cli/src/hook.mjs `noteOf`): what to do first, a model id as the line writes it, then why,
+    // shortened, the line to write and the source.
+    const reason = String(finding.reason ?? "").trim().replace(/^Names a model this change affects\.\s*/, "").replace(/\s*Moving to \S+ is more than a new id:[\s\S]*$/, "").replace(/\.?$/, ".")
+    const name = finding.surface?.name ?? ""
+    const model = finding.surface?.kind === "model"
+    const place = (Array.isArray(finding.where) ? finding.where : []).find((item) => item && item.file)
+    const content = place ? files.find((file) => file.path === place.file)?.content ?? null : null
+    const written = model && content && typeof place?.line === "number" ? writtenId(content.split("\n")[place.line - 1] ?? "", name) : null
+    const subject = model ? (written ? `${written} here` : `the model id here (${name})`) : [name, finding.version].filter(Boolean).join(" ")
+    const lead = finding.replacement && name ? `replace ${subject} with ${finding.replacement}. ` : ""
+    const write = finding.edit && typeof finding.edit.to === "string" && finding.edit.to.trim() ? ` Write: ${finding.edit.to.trim()}` : ""
+    const url = typeof finding.source === "string" ? finding.source : typeof finding.source?.url === "string" ? finding.source.url : null
+    const line = `${place ? `${place.file}${typeof place.line === "number" ? `:${place.line}` : ""}: ` : ""}${lead}${reason}${write}${url ? ` Source: ${url}` : ""}`
+    if (!lines.includes(line)) lines.push(line)
+  }
+  return lines.length ? { lines: lines.length, text: `Since.dev checked what was just written and found:\n${lines.map((line) => `- ${line}`).join("\n")}\nFix each one before you go on.` } : null
+}
+
 const ADVISORY = /^(?:GHSA|CVE|PYSEC|RUSTSEC|GO|OSV|MAL)-/i
+
+/** The exact line a finding says to write, or the command that moves a lockfile, as the model reads it (Feature 3). */
+function writeOf(edit) {
+  if (!edit || typeof edit !== "object") return {}
+  if (typeof edit.command === "string" && edit.command) return { run: edit.command }
+  if (typeof edit.to === "string" && edit.to.trim()) return { write: edit.to.trim(), ...(edit.note ? { note: String(edit.note).slice(0, 240) } : {}) }
+  return {}
+}
 
 /**
  * A check's answer as a model reads it. A finding with a date or an advisory is listed by itself, the most severe first, as the check
@@ -54,13 +100,14 @@ export function digest(answered) {
     const version = finding.version ?? null
     const dated = finding.effectiveDate ?? null
     if (finding.state !== "affected" || dated || ADVISORY.test(String(finding.reason ?? "")) || !version) {
-      listed.push({ name, version, state: finding.state, reason: String(finding.reason ?? "").slice(0, 240), replacement: finding.replacement ?? null, date: dated, line: finding.where?.[0]?.line ?? null })
+      listed.push({ name, version, state: finding.state, reason: String(finding.reason ?? "").slice(0, 240), replacement: finding.replacement ?? null, date: dated,
+        file: finding.where?.[0]?.file ?? null, line: finding.where?.[0]?.line ?? null, ...writeOf(finding.edit) })
       continue
     }
     const key = `${name}\0${version}`
     const first = behind.get(key)
     if (first) first.breakingChangesAfterIt++
-    else behind.set(key, { name, version, breakingChangesAfterIt: 1, first: String(finding.reason ?? "").slice(0, 240), line: finding.where?.[0]?.line ?? null })
+    else behind.set(key, { name, version, breakingChangesAfterIt: 1, first: String(finding.reason ?? "").slice(0, 240), file: finding.where?.[0]?.file ?? null, line: finding.where?.[0]?.line ?? null })
   }
   const waiting = (answered.unresolved ?? []).filter((item) => /reading/i.test(String(item.reason ?? ""))).map((item) => item.name)
   return short({
@@ -131,10 +178,16 @@ export const TOOLS = [
   {
     name: "check_code",
     description:
-      "Check code or a manifest you wrote against what has changed, before you give it to the user: its model IDs, API calls, imports and pinned versions. Give `code` with `language`, or a manifest's `content` with its file name in `path` (package.json, requirements.txt, pyproject.toml). `findings` lists what has ended, is ending or has a security advisory; `behind` lists each pinned version with how many breaking changes came after it; `stillReading` names what Since has not finished reading.",
+      "Check the files you wrote against what has changed, before you give them to the user: their model IDs, API calls, imports and pinned versions. Give `files`, every file with its path and content, in one call. Or give `code` with `language`, or one manifest's `content` with its file name in `path`. `findings` lists what has ended, is ending or has a security advisory, each with its file; `behind` lists each pinned version with how many breaking changes came after it; `stillReading` names what Since has not finished reading.",
     input_schema: {
       type: "object",
       properties: {
+        files: {
+          type: "array",
+          maxItems: 50,
+          description: "Every file of your answer, each with its path and content, in one call: code and its manifests are read together, so each import is checked at the version your manifest pins.",
+          items: { type: "object", properties: { path: { type: "string" }, content: { type: "string" } }, required: ["path", "content"] },
+        },
         code: { type: "string", description: "A snippet, with language." },
         language: { type: "string", description: "python, typescript, javascript, go, ruby, rust, php, java or csharp." },
         path: { type: "string", description: "A manifest's file name, with content." },
@@ -142,7 +195,9 @@ export const TOOLS = [
       },
     },
     async run(input) {
-      const body = input.path && input.content ? { manifest: { path: String(input.path), content: String(input.content) } } : { code: String(input.code ?? ""), language: String(input.language ?? "") }
+      const body = Array.isArray(input.files) && input.files.length
+        ? { files: input.files.map((file) => ({ path: String(file?.path ?? ""), content: String(file?.content ?? "") })) }
+        : input.path && input.content ? { manifest: { path: String(input.path), content: String(input.content) } } : { code: String(input.code ?? ""), language: String(input.language ?? "") }
       const answered = await checkWhole({ ...body, detail: "summary" }).catch((error) => ({ error: String(error.message ?? error) }))
       if (answered.error) return answered.error
       if (answered.refused) return `Not checked: ${answered.refused}`

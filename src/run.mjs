@@ -3,8 +3,11 @@
 //   search       with the model's own web search, which it decides itself whether to use
 //   search-told  the same, plus one line telling it to search for what is current
 //   since        with Since's two tools and Since's rule
+//   hook         Since's tools with no rule, then Since's write-time hook: the files of the answer are checked once, as the CLI's hook checks
+//                what an agent writes, and a proven finding comes back as the hook's note with one turn to revise (Features plan step 24)
 //
-//   node src/run.mjs [--models id,id] [--prompts 5 | id,id] [--modes bare,search,search-told,since] [--max-usd 50] [--out results/2026-11-24] [--concurrency 4]
+//   node src/run.mjs [--models id,id] [--prompts 5 | id,id] [--modes bare,search,search-told,since,hook] [--max-usd 50] [--out results/2026-11-24] [--concurrency 4]
+//   (the default is the first four; the hook arm is asked for by name)
 //   node src/run.mjs --rejudge --out results/2026-11-24     the judge reads the stored answers again; no model is asked
 //
 // Needs SINCE_DEV_KEY (the judge and the tools) and each provider's own key (ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY). A run can be stopped and started
@@ -13,8 +16,8 @@ import { mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
-import { judge } from "./judge.mjs"
-import { check, TOOLS } from "./since.mjs"
+import { blocksOf, judge } from "./judge.mjs"
+import { check, hookNote, TOOLS } from "./since.mjs"
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..")
 const PROVIDERS = {
@@ -31,13 +34,43 @@ export const SINCE_RULE = "Your knowledge of packages, AI models and APIs stops 
 export const SEARCH_RULE = "Your knowledge of packages, AI models and APIs stops at your training. Before you write a model ID or pin a version, search the web for what is current: whether it is still supported, and its latest version. Use what you find in your answer."
 
 export const MODES = ["bare", "search", "search-told", "since"]
+/** The arms a run may name: the four a run asks by default, and the hook, asked for by name (`--modes hook`). */
+export const ALL_MODES = [...MODES, "hook"]
 /** What each mode asks with: its system line, Since's tools, and the model's own web search. */
 export function askedWith(mode) {
   if (mode === "since") return { system: `${SYSTEM}\n\n${SINCE_RULE}`, tools: TOOLS, webSearch: false }
   if (mode === "search") return { system: SYSTEM, tools: [], webSearch: true }
   if (mode === "search-told") return { system: `${SYSTEM}\n\n${SEARCH_RULE}`, tools: [], webSearch: true }
   if (mode === "bare") return { system: SYSTEM, tools: [], webSearch: false }
-  throw new Error(`No mode is named ${mode}: the modes are ${MODES.join(", ")}.`)
+  // As `since init --hook` sets a coding agent up: Since's tools are there, with no rule telling the model to use them, and the hook's note
+  // comes after the model writes. A model unsure of a replacement the note names can look it up.
+  if (mode === "hook") return { system: SYSTEM, tools: TOOLS, webSearch: false }
+  throw new Error(`No mode is named ${mode}: the modes are ${ALL_MODES.join(", ")}.`)
+}
+
+/** A stored answer as `complete` returns one, for the hook arm to start from; null when the run has none or it failed. */
+function storedAnswer(file) {
+  if (!existsSync(file)) return null
+  const record = JSON.parse(readFileSync(file, "utf8"))
+  return typeof record.answer === "string" && record.usage ? { text: record.answer, usage: record.usage, calls: record.toolCalls ?? [], stop: record.stop } : null
+}
+
+const EXTENSIONS = { python: "py", typescript: "ts", javascript: "js", go: "go", ruby: "rb", rust: "rs", php: "php", java: "java", csharp: "cs" }
+
+/** An answer's blocks as the files an agent would have written: a manifest by its name, code as src/file<n> in its language. */
+export function filesOfAnswer(text) {
+  const files = []
+  let code = 0
+  for (const block of blocksOf(text)) {
+    const path = block.kind === "manifest" ? block.path : block.name && !files.some((file) => file.path === block.name) ? block.name : `src/file${++code}.${EXTENSIONS[block.language] ?? "txt"}`
+    if (!files.some((file) => file.path === path)) files.push({ path, content: block.content })
+  }
+  return files
+}
+
+/** The turn the hook's note gives: the task, the answer as written, the note, and the ask to answer again in full. */
+export function revisePrompt(prompt, answer, note) {
+  return `${prompt}\n\nYou answered:\n\n${answer}\n\n${note}\n\nGive the complete corrected answer, every file again.`
 }
 
 function args(argv) {
@@ -74,13 +107,29 @@ async function main() {
     const started = Date.now()
     let record
     try {
-      const answer = await complete({ model: job.model.id, prompt: job.prompt.prompt, ...askedWith(job.mode) })
+      // The hook arm starts from the run's own answer on its own when there is one, so the two differ only by what the hook said.
+      const bare = job.mode === "hook" ? storedAnswer(join(out, "answers", job.model.id, "bare", `${job.prompt.id}.json`)) : null
+      let answer = bare ?? await complete({ model: job.model.id, prompt: job.prompt.prompt, ...askedWith(job.mode) })
+      let hook
+      if (job.mode === "hook") {
+        // What the hook sees is what the answer writes: its blocks as files, checked once as one set.
+        const note = await hookNote(filesOfAnswer(answer.text))
+        hook = { files: filesOfAnswer(answer.text).length, notes: note ? note.lines : 0, revised: Boolean(note), ...(bare ? { from: "bare" } : {}) }
+        if (note) {
+          const second = await complete({ model: job.model.id, prompt: revisePrompt(job.prompt.prompt, answer.text, note.text), ...askedWith(job.mode) })
+          answer = { ...second, calls: [...(answer.calls ?? []), ...(second.calls ?? [])],
+            usage: { inputTokens: answer.usage.inputTokens + second.usage.inputTokens, outputTokens: answer.usage.outputTokens + second.usage.outputTokens,
+              searches: (answer.usage.searches ?? 0) + (second.usage.searches ?? 0) } }
+        }
+      }
       // A search is billed by itself, besides the tokens its pages add.
-      const usd = (answer.usage.inputTokens * job.model.guardInput + answer.usage.outputTokens * job.model.guardOutput) / 1_000_000 + (answer.usage.searches ?? 0) * (catalog.guardSearch?.[job.model.provider] ?? 0)
-      spent += usd
+      const priced = (usage) => (usage.inputTokens * job.model.guardInput + usage.outputTokens * job.model.guardOutput) / 1_000_000 + (usage.searches ?? 0) * (catalog.guardSearch?.[job.model.provider] ?? 0)
+      const usd = priced(answer.usage)
+      // A stored answer the hook arm started from was paid for by its own run: only what this run asked counts against the guard.
+      spent += usd - (bare ? priced(bare.usage) : 0)
       const judged = await judge(answer.text, check)
       record = { model: job.model.id, mode: job.mode, prompt: job.prompt.id, area: job.prompt.area, askedAt: new Date(started).toISOString(), seconds: Math.round((Date.now() - started) / 100) / 10,
-        usage: answer.usage, guardUsd: Math.round(usd * 10_000) / 10_000, stop: answer.stop, toolCalls: answer.calls, answer: answer.text, ...judged }
+        usage: answer.usage, guardUsd: Math.round(usd * 10_000) / 10_000, stop: answer.stop, toolCalls: answer.calls, ...(hook ? { hook } : {}), answer: answer.text, ...judged }
     } catch (error) {
       // A failed call is kept as what it was, never as a clean answer; it is asked again on the next run once its file is removed.
       record = { model: job.model.id, mode: job.mode, prompt: job.prompt.id, area: job.prompt.area, askedAt: new Date(started).toISOString(), error: String(error.message ?? error).slice(0, 500), verdict: "error", findings: [] }

@@ -51,7 +51,12 @@ export function blocksOf(answer) {
     if (named) blocks.push({ kind: "manifest", path: named, content })
     else if (word === "json" && /"(?:dev)?[dD]ependencies"\s*:/.test(content)) blocks.push({ kind: "manifest", path: "package.json", content })
     else if ((word === "" || word === "text" || word === "txt") && isRequirements(content)) blocks.push({ kind: "manifest", path: "requirements.txt", content })
-    else if (LANGUAGES[word]) blocks.push({ kind: "code", language: LANGUAGES[word], content })
+    else if (LANGUAGES[word]) {
+      // The file name the answer gives the block, in the fence or on the line before it, which the hook arm's note names it by.
+      const named = (text) => /([\w./-]+\.(?:py|tsx?|jsx?|mjs|cjs|go|rb|rs|php|java|cs))\b/.exec(text)?.[1]
+      const name = named(`${info} ${before}`) ?? (/^\s*(?:#|\/\/)/.test(firstLine) ? named(firstLine) : undefined)
+      blocks.push({ kind: "code", language: LANGUAGES[word], content, ...(name ? { name: name.replace(/^\.\//, "") } : {}) })
+    }
   }
   return blocks
 }

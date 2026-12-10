@@ -14,6 +14,7 @@ A model writes the model IDs, versions and API calls that were current when it w
    - **with Since:** the same, plus two tools (`whats_changed` and `check_code`) and one rule: read what is current before you write a model ID or a version, and check the code before you answer.
      `whats_changed` answers for one package (its latest version, and what changed after a version), one model ID, API or runtime, or one provider's current models. `check_code` answers with what has ended, is ending or has an advisory, then one line for each pinned version that is behind (`src/since.mjs`).
      A model may call the tools for seven rounds. With the results of its last calls it is told, in the same words for every provider, that its checks are over, and the round after has no tools. So a model that keeps checking still gives an answer that can be judged.
+   - **with the hook** (asked for by name, `--modes hook`): set up as `since init --hook` sets up a coding agent, with Since's tools and no rule telling the model to use them, then Since's write-time hook. The answer's blocks are checked once, as the files an agent would have written, and a proven finding comes back as the hook's note with one turn to revise, in which the model may look up what the note names (`hookNote` in `src/since.mjs`). It starts from the run's own answer on its own when there is one, so the first answer is the same and what differs is what the hook said.
 3. **The judge reads every answer.** Each fenced code block goes to Since's check (`POST /v1/check`): a snippet with its language, a manifest with its file name. Only findings the check settled count. A finding it could not settle, such as a package named with no version, never counts. The check answers 500 findings a page, the most severe first, and the judge reads every page: a version line that ended can sit behind hundreds of breaking changes.
 
 ## How an answer is counted
@@ -78,7 +79,7 @@ Add `--site <file>` to also write the table as JSON, as the page at since.dev/de
 
 - `--models id,id` runs only those models from `models.json`.
 - `--prompts 5` runs five prompts spread over every area; `--prompts claude-01,npm-03` runs those.
-- `--modes bare,since` runs only those ways (`bare`, `search`, `search-told`, `since`).
+- `--modes bare,since` runs only those ways (`bare`, `search`, `search-told`, `since`, and `hook`, which runs only when named).
 - `--max-usd` stops the run before it spends more. The count uses the rates in `models.json`, set at one and a half times list prices on purpose: they are a guard, not a price list. A web search counts its own fee (`guardSearch`) besides its tokens.
 - A run can be stopped and started again. An answer already in the folder is not asked for twice.
 - `--rejudge --out results/<day>` has the judge read a run's stored answers again and asks no model: for a judge that changed, or to see what a later day makes of the same answers.

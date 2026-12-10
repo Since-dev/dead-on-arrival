@@ -2,8 +2,8 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 
 import { blocksOf, findingOf, fold, judge, PAGES_MAX, verdictOf } from "./src/judge.mjs"
-import { endDates, leaderboard, siteData, sourcesPage, summarize, usd } from "./src/report.mjs"
-import { askedWith, MODES, SEARCH_RULE, SINCE_RULE, SYSTEM } from "./src/run.mjs"
+import { callFacts, endDates, leaderboard, siteData, sourcesPage, summarize, usd } from "./src/report.mjs"
+import { ALL_MODES, askedWith, filesOfAnswer, MODES, revisePrompt, SEARCH_RULE, SINCE_RULE, SYSTEM } from "./src/run.mjs"
 import { digest, TOOLS } from "./src/since.mjs"
 import { complete as claude } from "./src/providers/anthropic.mjs"
 import { complete as gemini } from "./src/providers/google.mjs"
@@ -116,7 +116,7 @@ test("a check reads to a model as what ended or has an advisory, then one line f
   const read = JSON.parse(text)
   assert.deepEqual(read.findings.map((finding) => [finding.name, finding.date, finding.replacement, finding.state]),
     [["gpt-4o", "2026-02-16", "gpt-6.1-sol", "affected"], ["next", null, null, "affected"], ["requests", null, null, "needs_review"]])
-  assert.deepEqual(read.behind, [{ name: "fastapi", version: "0.115.6", breakingChangesAfterIt: 2, first: "first change", line: 1 }, { name: "uvicorn", version: "0.34.0", breakingChangesAfterIt: 1, first: "a change", line: 1 }])
+  assert.deepEqual(read.behind, [{ name: "fastapi", version: "0.115.6", breakingChangesAfterIt: 2, first: "first change", file: null, line: 1 }, { name: "uvicorn", version: "0.34.0", breakingChangesAfterIt: 1, first: "a change", file: null, line: 1 }])
   assert.deepEqual([read.stillReading, "notAllRead" in read], [["pypi:fastapi@0.115.6"], false])
 })
 
@@ -159,7 +159,8 @@ test("the leaderboard's rates are over judged answers only, bare first, then eac
   const site = siteData(rows, { day: "2026-11-24", prompts: ["p1", "p2"], modelNames: [{ id: "a", name: "Model A", provider: "x" }] })
   assert.deepEqual([site.day, site.prompts, site.models], ["2026-11-24", 2, [{ id: "a", name: "Model A", provider: "x" }, { id: "b", name: "b", provider: null }]])
   assert.deepEqual(site.rows.find((entry) => entry.model === "a" && entry.mode === "bare"),
-    { model: "a", mode: "bare", answers: 4, judged: 2, dead: 1, dying: 0, vulnerable: 0, behind: 0, clean: 1, unjudged: 1, errors: 1, toolCalls: 0, searched: 0, searches: 0, deadRate: 50, deadOrDyingRate: 50, vulnerableRate: 0, searchRate: null, searchesPerAnswer: null, sourcesPerAnswer: null, tokensPerAnswer: null, usdPerAnswer: null })
+    { model: "a", mode: "bare", answers: 4, judged: 2, dead: 1, dying: 0, vulnerable: 0, behind: 0, clean: 1, unjudged: 1, errors: 1, toolCalls: 0, searched: 0, searches: 0, deadRate: 50, deadOrDyingRate: 50, vulnerableRate: 0, searchRate: null, searchesPerAnswer: null, sourcesPerAnswer: null, tokensPerAnswer: null, usdPerAnswer: null,
+      repeatCallsPerAnswer: 0, pins: 0, guessedPinRate: null, moves: 0, editRate: null, unversionedPerAnswer: 0 })
 })
 
 test("counts each answer's distinct search sources: pages, or for Gemini the sites its search found", () => {
@@ -312,6 +313,19 @@ test("the four modes ask the same prompt: on its own, with search, told to searc
   // The told-to-search line opens as Since's rule does, so the two differ only in how the model is told to look.
   assert.equal(SEARCH_RULE.split(". ")[0], SINCE_RULE.split(". ")[0])
   assert.throws(() => askedWith("web"), /No mode is named web/)
+  // The hook arm asks as `since init --hook` sets an agent up: the tools, no rule; what differs from "with Since" is the note after the answer.
+  assert.deepEqual(ALL_MODES, [...MODES, "hook"])
+  assert.deepEqual([askedWith("hook").system, askedWith("hook").tools.length, askedWith("hook").webSearch], [SYSTEM, TOOLS.length, false])
+})
+
+test("the hook arm reads an answer's blocks as the files an agent writes, and its revise turn holds the task, the answer and the note", () => {
+  const answer = "Here:\n\n`package.json`:\n```json\n{ \"dependencies\": { \"openai\": \"4.0.0\" } }\n```\n\n```ts\nconst m = \"gpt-4o\"\n```\n\n```python\nprint(1)\n```\n"
+  assert.deepEqual(filesOfAnswer(answer).map((file) => file.path), ["package.json", "src/file1.ts", "src/file2.py"])
+  // A block the answer names is the file of that name, as the model wrote it.
+  assert.deepEqual(filesOfAnswer("`app/chat.py`:\n```python\nprint(1)\n```\n").map((file) => file.path), ["app/chat.py"])
+  const turn = revisePrompt("Write a chat app.", answer, "Since.dev checked what was just written and found:\n- src/file1.ts:1: retired.")
+  assert.ok(turn.startsWith("Write a chat app.\n\nYou answered:\n\n"))
+  assert.ok(turn.includes("- src/file1.ts:1: retired.") && turn.endsWith("Give the complete corrected answer, every file again."))
 })
 
 test("with web search, the Claude adapter declares Claude's own search, records each query, counts the searches, and goes on with a paused turn", async () => {
@@ -411,4 +425,60 @@ test("every end date a verdict rests on is listed once, with its source and how 
   assert.ok(page.includes("| claude-3-5-sonnet-20241022 |  | 2025-10-22 | dead | claude-sonnet-5-5 | [link](https://docs.anthropic.com/deprecations) | 2 | 1 |"))
   assert.ok(page.includes("| nodejs | 22 | 2027-01-10 | dying |  | none given | 1 | 0 |"))
   assert.doesNotMatch(page, /\u2014/)
+})
+
+test("counts an answer's repeat checks, guessed versions and moves with the line to write (Feature 3)", async () => {
+  const { callFacts, pinsOf } = await import("./src/report.mjs")
+  const text = ["requirements.txt", "```", "anthropic==2.10.0", "requests>=2.32.4", "```", "", "```json", '{ "dependencies": { "zod": "^4.1.0", "x": "latest" } }', "```"].join("\n")
+  assert.deepEqual(pinsOf(text), [{ name: "anthropic", version: "2.10.0" }, { name: "requests", version: "2.32.4" }, { name: "zod", version: "4.1.0" }])
+  const check = (findings) => ({ name: "check_code", input: { path: "requirements.txt", content: "x" }, output: JSON.stringify({ findings }) })
+  const facts = callFacts({ answer: text, toolCalls: [
+    { name: "whats_changed", input: { package: "pypi:anthropic" }, output: '{"package":{"latest":"2.10.0"}}' },
+    check([{ name: "requests", replacement: "2.32.4", write: "requests==2.32.4" }, { name: "x", replacement: null }]),
+    check([{ name: "zod", replacement: "4.2.0" }]),
+  ] })
+  assert.deepEqual(facts, { repeats: 1, pins: 3, guessed: 1, moves: 2, edits: 1, unversioned: 0 })
+})
+
+test("hands the model the exact line a finding says to write", () => {
+  const text = digest({ findings: [{ surface: { name: "lodash" }, version: "4.17.20", state: "affected", reason: "GHSA-x", replacement: "4.17.21", where: [{ line: 3 }],
+    edit: { file: "package.json", line: 3, from: '"lodash": "4.17.20"', to: '    "lodash": "4.17.21"', note: "Pins lodash to 4.17.21." } }] })
+  assert.match(text, /"write":"\\"lodash\\": \\"4\.17\.21\\""/)
+})
+
+test("the Since arm sends one set of files, each finding names its file, and a later call naming a checked path is one repeat (Feature 4)", async () => {
+  const sent = []
+  const saved = globalThis.fetch
+  process.env.SINCE_DEV_KEY ??= "test-key"
+  globalThis.fetch = async (_url, init) => {
+    sent.push(JSON.parse(init.body))
+    return Response.json({ findings: [{ surface: { name: "openai" }, version: "4.20.0", state: "affected", reason: "GHSA-y", where: [{ file: "src/app.ts", line: 2 }] }] })
+  }
+  try {
+    const tool = TOOLS.find((each) => each.name === "check_code")
+    assert.equal(tool.input_schema.properties.files.maxItems, 50)
+    const out = JSON.parse(await tool.run({ files: [{ path: "package.json", content: "{}" }, { path: "src/app.ts", content: "import OpenAI from 'openai'" }] }))
+    assert.deepEqual(sent[0].files.map((file) => file.path), ["package.json", "src/app.ts"])
+    assert.equal(out.findings[0].file, "src/app.ts")
+  } finally {
+    globalThis.fetch = saved
+  }
+  const files = (paths) => ({ name: "check_code", input: { files: paths.map((path) => ({ path, content: "" })) }, output: JSON.stringify({ findings: [{ reason: "2 changes apply to some versions of zod, and no installed version was given." }] }) })
+  const facts = callFacts({ answer: "", toolCalls: [files(["package.json", "src/a.ts"]), files(["src/a.ts"]), files(["src/b.ts"])] })
+  assert.equal(facts.repeats, 1)
+  assert.equal(facts.unversioned, 3)
+})
+
+test("the report sets the hook arm beside the model on its own and with Since's tools, with how often the hook sent an answer back", () => {
+  const answer = (mode, verdict, extra = {}) => ({ model: "m", mode, prompt: `p-${Math.random()}`, verdict, findings: [], toolCalls: [], usage: { inputTokens: 10, outputTokens: 10 }, ...extra })
+  const rows = summarize([
+    answer("bare", "dead"), answer("bare", "clean"),
+    answer("hook", "clean", { hook: { files: 2, notes: 1, revised: true } }), answer("hook", "clean", { hook: { files: 1, notes: 0, revised: false } }),
+    answer("since", "clean", { toolCalls: [{ name: "check_code" }, { name: "whats_changed" }, { name: "check_code" }] }), answer("since", "dead", { toolCalls: [{ name: "check_code" }] }),
+  ])
+  const hook = rows.find((row) => row.mode === "hook")
+  assert.deepEqual([hook.revisedRate, hook.checksPerAnswer, hook.deadOrDyingRate], [50, 1, 0])
+  const text = leaderboard(rows, { day: "2026-11-22", prompts: ["p"] })
+  assert.ok(text.includes("## The write-time hook"))
+  assert.ok(text.includes("| m | 50% | 0% | 50% | 50% | 1 | 2 |"), text.split("## The write-time hook")[1])
 })
